@@ -7,6 +7,8 @@
 #include "iree/hal/driver/amd/gpu/code.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <semaphore>
 #include <thread>
@@ -33,8 +35,9 @@ class CodeTest : public ::testing::Test {
     bool allocated = false;
     // Native host view remains owned until explicit destruction.
     bool mapped = false;
-    // Completed host flushes before native code publication.
-    uint32_t flush_count = 0;
+    // Completed host flushes before native code publication. Atomic: a second
+    // publisher flushes the same mapped code while the first owns the queue.
+    std::atomic<uint32_t> flush_count{0};
     // Calling thread that acquired this native backing.
     std::thread::id allocation_thread;
   };
@@ -208,7 +211,7 @@ class CodeTest : public ::testing::Test {
                 ++self->cache_actions_;
                 EXPECT_EQ(self->copied_bytes_, self->expected_copy_length_);
                 if (self->resident_.host_access) {
-                  EXPECT_EQ(self->memories_[1].flush_count, 1u);
+                  EXPECT_GE(self->memories_[1].flush_count.load(), 1u);
                 }
                 break;
               case 0x10:  // NOP aligns KERNEL commands.
@@ -220,6 +223,7 @@ class CodeTest : public ::testing::Test {
             i += count;
           }
           *point = ++self->submitted_;
+          self->last_submission_time_ = iree_time_now();
           if (self->auto_retire_) {
             self->retired_ = *point;
           }
@@ -234,6 +238,17 @@ class CodeTest : public ::testing::Test {
     api_.kernel_queue_refresh_status = [](amdf_kernel_queue_t* queue,
                                           amdf_kernel_queue_status_t* info) {
       auto* self = reinterpret_cast<CodeTest*>(queue);
+      if (self->hold_first_refresh_ && self->refresh_count_++ == 0) {
+        // The first publisher keeps the queue while the test queues a second
+        // publication behind it.
+        self->first_refresh_held_.release();
+        self->first_refresh_release_.acquire();
+      }
+      if (self->retire_delay_ms_ && self->retired_ < self->submitted_ &&
+          iree_time_now() - self->last_submission_time_ >=
+              (iree_time_t)self->retire_delay_ms_ * 1000000) {
+        self->retired_ = self->submitted_;
+      }
       info->retired_submission = self->retired_;
       info->terminal_status = self->retirement_status_;
       return AMDF_STATUS_OK;
@@ -451,8 +466,18 @@ class CodeTest : public ::testing::Test {
   uint32_t cache_actions_ = 0;
   // Number of successful native access-cessation operations.
   uint32_t stops_ = 0;
-  // Explicit native retirement proof, independent of command-memory contents.
+  // Native retirement proof, independent of command-memory contents.
   uint64_t retired_ = 0;
+  // Native retirement becomes visible this long after acceptance, zero at once.
+  uint32_t retire_delay_ms_ = 0;
+  // Acceptance time of the latest native submission.
+  iree_time_t last_submission_time_ = 0;
+  // Blocks the first retirement query until released, modelling a publisher
+  // that already owns the queue when another caller arrives.
+  bool hold_first_refresh_ = false;
+  uint32_t refresh_count_ = 0;
+  std::counting_semaphore<> first_refresh_held_{0};
+  std::counting_semaphore<> first_refresh_release_{0};
   // False leaves accepted work pending until terminal closure.
   bool auto_retire_ = true;
   // Native notification enrollment has observed the accepted submission.
@@ -653,6 +678,32 @@ TEST_F(CodeTest, UserPublicationRechecksAfterNativeEventExpiry) {
   EXPECT_EQ(native_cache_.stops, 1u);
   EXPECT_EQ(iree_hal_amd_gpu_code_queue_free(cache), AMDF_STATUS_OK);
   EXPECT_FALSE(memories_[2].allocated);
+}
+
+TEST_F(CodeTest, QueuedPublisherDoesNotSpendItsBudgetOnTheWait) {
+  // A publisher's budget covers its own native work only. The first publisher
+  // holds the queue for longer than the second publisher's whole budget, so a
+  // deadline that started on arrival expires while it waits, before its own
+  // submission. Native retirement of each publication then takes 50 ms.
+  resident_.host_access = control_.host_access;
+  hold_first_refresh_ = true;
+  retire_delay_ms_ = 50;
+  auto_retire_ = false;
+  IREE_ASSERT_OK(Allocate());
+  ASSERT_EQ(upload_, nullptr);
+
+  std::thread first([&] { IREE_EXPECT_OK(Publish()); });
+  first_refresh_held_.acquire();  // The first publisher owns the queue.
+  std::thread second([&] { IREE_EXPECT_OK(Publish(iree_make_timeout_ms(200))); });
+  // The second publisher is queued behind it and its budget is spent.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  first_refresh_release_.release();
+  first.join();
+  second.join();
+
+  EXPECT_EQ(submitted_, 2u);
+  EXPECT_EQ(retired_, 2u);
+  EXPECT_EQ(cache_actions_, 2u);
 }
 
 }  // namespace
