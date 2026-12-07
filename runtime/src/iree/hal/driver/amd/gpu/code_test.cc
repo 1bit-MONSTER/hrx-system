@@ -69,6 +69,21 @@ class CodeTest : public ::testing::Test {
     return *reinterpret_cast<Memory*>(memory);
   }
 
+  static void RecordContextFailure(void* user_data, amdf_status_t status,
+                                   const char* operation) {
+    auto* self = reinterpret_cast<CodeTest*>(user_data);
+    ++self->context_failures_;
+    self->last_context_failure_ = status;
+    self->last_context_operation_ = operation;
+  }
+
+  // What the device would have been told: a publication that is merely late
+  // must report nothing, a publication that fails must report once and name
+  // itself (engine#3970).
+  uint32_t context_failures_ = 0;
+  amdf_status_t last_context_failure_ = AMDF_STATUS_OK;
+  const char* last_context_operation_ = nullptr;
+
   void SetUp() override {
     api_.memory_scope_query_info = [](amdf_memory_scope_t*,
                                       amdf_memory_scope_info_t* info) {
@@ -292,6 +307,10 @@ class CodeTest : public ::testing::Test {
         iree_hal_amd_fabric_event_native_handle(&context_.kernel_event);
     context_.event_sink = {[](void*, const iree_hal_device_event_t*) {},
                            nullptr};
+    // Every escalation out of a publication lands here (context.c:194-203);
+    // the arms below assert both directions of that contract (engine#3970).
+    context_.execution_failure.notify = RecordContextFailure;
+    context_.execution_failure.user_data = this;
     IREE_ASSERT_OK(
         iree_hal_amd_gpu_context_prepare_memory(&context_, UINT32_MAX));
     control_.scope = reinterpret_cast<amdf_memory_scope_t*>(this);
@@ -625,6 +644,11 @@ TEST_F(CodeTest, CheckedNativeFailureOverridesRetirementPosition) {
   EXPECT_EQ(retired_, submitted_);
   EXPECT_EQ(code_.handle, nullptr);
   EXPECT_TRUE(memories_[1].allocated);
+  // The other half of the contract: a failing publication still reaches the
+  // device, once, with its own name, so a queue close is never anonymous.
+  EXPECT_EQ(context_failures_, 1u);
+  EXPECT_EQ(last_context_failure_, retirement_status_);
+  EXPECT_STREQ(last_context_operation_, "compute code publication");
   Stop();
 }
 
@@ -717,6 +741,8 @@ TEST_F(CodeTest, QueuedPublisherDoesNotSpendItsBudgetOnTheWait) {
   EXPECT_EQ(submitted_, 2u);
   EXPECT_EQ(retired_, 2u);
   EXPECT_EQ(cache_actions_, 2u);
+}
+
 TEST_F(CodeTest, PublicationDeadlineLeavesThePublisherOpen) {
   IREE_ASSERT_OK(Allocate());
   auto_retire_ = false;
@@ -724,6 +750,11 @@ TEST_F(CodeTest, PublicationDeadlineLeavesThePublisherOpen) {
                         Publish(iree_immediate_timeout()));
   EXPECT_EQ(submitted_, 1u);
   EXPECT_EQ(retired_, 0u);
+  // A late publication is late, not a device failure: this is what kept a
+  // first decode that overran code_publication_timeout_ms from closing every
+  // queue (engine#3970).
+  EXPECT_EQ(context_failures_, 0u);
+  EXPECT_EQ(last_context_operation_, nullptr);
   // A late publication is late, not fatal: once the point retires, the next
   // publication is accepted instead of meeting a closed publisher
   // (engine#3916).
