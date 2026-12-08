@@ -162,8 +162,9 @@ request throughput and energy per request, but long GPU operations may consume
 more CPU without completing faster. Idle devices can sleep.
 
 `code_publication_timeout_ms` bounds each synchronous code publication
-(default 60,000 ms). The loader establishes one absolute deadline before host
-publication and carries it across every native upload chunk. While accepted
+(default 60,000 ms). The loader establishes one absolute deadline once it owns
+the publication queue, so waiting for a concurrent publisher spends none of
+its budget, and carries it across every native upload chunk. While accepted
 work remains pending, native events are treated as wake hints and authoritative
 retirement is rechecked no later than every five milliseconds. Deadline expiry
 fails the device and preserves the target allocation until native execution is

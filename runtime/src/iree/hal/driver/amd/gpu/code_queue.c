@@ -354,7 +354,6 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
     iree_hal_amd_gpu_code_queue_t* queue, iree_timeout_t timeout,
     iree_hal_amd_fabric_memory_t* memory, iree_const_byte_span_t contents) {
   IREE_TRACE_ZONE_BEGIN(z0);
-  iree_convert_timeout_to_absolute(&timeout);
   uint64_t address = 0;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0, IREE_HAL_AMD_STATUS_FROM_AMDF(
@@ -362,6 +361,9 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
                   memory->handle, 0, AMDF_MEMORY_ADDRESS_GPU, &address),
               "query code publication address"));
   iree_slim_mutex_lock(&queue->mutex);
+  // The budget starts when this publisher owns the queue: time spent waiting
+  // for a concurrent publisher above must not be charged to it.
+  iree_convert_timeout_to_absolute(&timeout);
   const amdf_status_t closing = (amdf_status_t)iree_atomic_load(
       &queue->closing_failure, iree_memory_order_acquire);
   if (!amdf_status_is_ok(closing) && amdf_status_is_ok(queue->failure)) {
