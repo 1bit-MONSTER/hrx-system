@@ -69,6 +69,21 @@ class CodeTest : public ::testing::Test {
     return *reinterpret_cast<Memory*>(memory);
   }
 
+  static void RecordContextFailure(void* user_data, amdf_status_t status,
+                                   const char* operation) {
+    auto* self = reinterpret_cast<CodeTest*>(user_data);
+    ++self->context_failures_;
+    self->last_context_failure_ = status;
+    self->last_context_operation_ = operation;
+  }
+
+  // What the device would have been told: a publication that is merely late
+  // must report nothing, a publication that fails must report once and name
+  // itself (engine#3970).
+  uint32_t context_failures_ = 0;
+  amdf_status_t last_context_failure_ = AMDF_STATUS_OK;
+  const char* last_context_operation_ = nullptr;
+
   void SetUp() override {
     api_.memory_scope_query_info = [](amdf_memory_scope_t*,
                                       amdf_memory_scope_info_t* info) {
@@ -224,6 +239,7 @@ class CodeTest : public ::testing::Test {
           }
           *point = ++self->submitted_;
           self->last_submission_time_ = iree_time_now();
+          self->refreshes_at_submit_ = self->refreshes_;
           if (self->auto_retire_) {
             self->retired_ = *point;
           }
@@ -244,9 +260,13 @@ class CodeTest : public ::testing::Test {
         self->first_refresh_held_.release();
         self->first_refresh_release_.acquire();
       }
-      if (self->retire_delay_ms_ && self->retired_ < self->submitted_ &&
+      ++self->refreshes_;
+      const bool retire_delayed =
+          self->retire_delay_ms_ && self->retired_ < self->submitted_ &&
           iree_time_now() - self->last_submission_time_ >=
-              (iree_time_t)self->retire_delay_ms_ * 1000000) {
+              (iree_time_t)self->retire_delay_ms_ * 1000000;
+      if (retire_delayed || self->retire_on_refresh_) {
+        self->retire_on_refresh_ = false;
         self->retired_ = self->submitted_;
       }
       info->retired_submission = self->retired_;
@@ -287,6 +307,10 @@ class CodeTest : public ::testing::Test {
         iree_hal_amd_fabric_event_native_handle(&context_.kernel_event);
     context_.event_sink = {[](void*, const iree_hal_device_event_t*) {},
                            nullptr};
+    // Every escalation out of a publication lands here (context.c:194-203);
+    // the arms below assert both directions of that contract (engine#3970).
+    context_.execution_failure.notify = RecordContextFailure;
+    context_.execution_failure.user_data = this;
     IREE_ASSERT_OK(
         iree_hal_amd_gpu_context_prepare_memory(&context_, UINT32_MAX));
     control_.scope = reinterpret_cast<amdf_memory_scope_t*>(this);
@@ -444,8 +468,8 @@ class CodeTest : public ::testing::Test {
   amdf_api_t api_ = {};
   // Native compute submission dependency.
   amdf_gpu_api_t gpu_ = {};
-  // Queue control, final code, and optional USER publisher control.
-  std::array<Memory, 3> memories_;
+  // Queue control, final code targets, and optional USER publisher control.
+  std::array<Memory, 5> memories_;
   // Number of native acquisition attempts, including rejected requests.
   uint32_t acquisitions_ = 0;
   // One-based acquisition to reject, or zero for success.
@@ -458,6 +482,14 @@ class CodeTest : public ::testing::Test {
   amdf_status_t retirement_status_ = AMDF_STATUS_OK;
   // Number of accepted native submissions.
   uint64_t submitted_ = 0;
+  // Native status refreshes observed during publication waits.
+  uint32_t refreshes_ = 0;
+  // Native refresh count at the most recent accepted submission, so a test can
+  // show that a publication waited for retirement before it reused the slot.
+  uint32_t refreshes_at_submit_ = 0;
+  // Retires the accepted point on the next native status refresh, modelling a
+  // consumer that catches up while a publisher is waiting.
+  bool retire_on_refresh_ = false;
   // Total bytes copied by the native command dependency.
   uint64_t copied_bytes_ = 0;
   // Required byte count before instruction-cache publication.
@@ -612,6 +644,11 @@ TEST_F(CodeTest, CheckedNativeFailureOverridesRetirementPosition) {
   EXPECT_EQ(retired_, submitted_);
   EXPECT_EQ(code_.handle, nullptr);
   EXPECT_TRUE(memories_[1].allocated);
+  // The other half of the contract: a failing publication still reaches the
+  // device, once, with its own name, so a queue close is never anonymous.
+  EXPECT_EQ(context_failures_, 1u);
+  EXPECT_EQ(last_context_failure_, retirement_status_);
+  EXPECT_STREQ(last_context_operation_, "compute code publication");
   Stop();
 }
 
@@ -704,6 +741,94 @@ TEST_F(CodeTest, QueuedPublisherDoesNotSpendItsBudgetOnTheWait) {
   EXPECT_EQ(submitted_, 2u);
   EXPECT_EQ(retired_, 2u);
   EXPECT_EQ(cache_actions_, 2u);
+}
+
+TEST_F(CodeTest, PublicationDeadlineLeavesThePublisherOpen) {
+  IREE_ASSERT_OK(Allocate());
+  auto_retire_ = false;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                        Publish(iree_immediate_timeout()));
+  EXPECT_EQ(submitted_, 1u);
+  EXPECT_EQ(retired_, 0u);
+  // A late publication is late, not a device failure: this is what kept a
+  // first decode that overran code_publication_timeout_ms from closing every
+  // queue (engine#3970).
+  EXPECT_EQ(context_failures_, 0u);
+  EXPECT_EQ(last_context_operation_, nullptr);
+  // A late publication is late, not fatal: once the point retires, the next
+  // publication is accepted instead of meeting a closed publisher
+  // (engine#3916).
+  retired_ = submitted_;
+  auto_retire_ = true;
+  IREE_ASSERT_OK(Allocate());
+  copied_bytes_ = 0;  // the fake accounts copies per publication
+  IREE_ASSERT_OK(Publish());
+  EXPECT_EQ(submitted_, 2u);
+  Stop();
+}
+
+TEST_F(CodeTest, TimedOutPointRetiresBeforeTheNextPublicationReusesTheSlot) {
+  IREE_ASSERT_OK(Allocate());
+  auto_retire_ = false;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                        Publish(iree_immediate_timeout()));
+  ASSERT_EQ(submitted_, 1u);
+  const uint32_t refreshes_before = refreshes_;
+  // The timed-out point is still in the single command slot, so the next
+  // publication must wait for it to retire before it writes the slot again.
+  retire_on_refresh_ = true;
+  auto_retire_ = true;
+  IREE_ASSERT_OK(Allocate());
+  copied_bytes_ = 0;  // the fake accounts copies per publication
+  IREE_ASSERT_OK(Publish());
+  EXPECT_EQ(submitted_, 2u);
+  EXPECT_GT(refreshes_at_submit_, refreshes_before)
+      << "the second publication rewrote the slot before proving retirement";
+  Stop();
+}
+
+TEST_F(CodeTest, ConcurrentPublicationsThroughOneQueueAllComplete) {
+  // One queue, four publishers: each publication waits for its own point, and
+  // none observes another publisher's failure (engine#3916).
+  constexpr size_t kPublishers = 4;
+  struct Target {
+    iree_hal_amd_fabric_memory_t code = {};
+    iree_hal_amd_gpu_code_upload_t* upload = nullptr;
+  };
+  // Mapped targets publish without an upload copy, so the four publishers do
+  // not share the fake's per-publication copy accounting.
+  resident_.host_access = control_.host_access;
+  std::array<Target, kPublishers> targets;
+  for (auto& target : targets) {
+    IREE_ASSERT_OK(Allocate());
+    target.code = code_;
+    target.upload = upload_;
+  }
+  std::array<std::thread, kPublishers> publishers;
+  for (size_t i = 0; i < kPublishers; ++i) {
+    publishers[i] = std::thread([&, i] {
+      iree_status_t status = iree_hal_amd_gpu_code_publish(
+          &context_, queue_, iree_infinite_timeout(), &targets[i].code,
+          &targets[i].upload);
+      if (!iree_status_is_ok(status)) {
+        ADD_FAILURE() << "publication " << i << ": "
+                      << iree_status_code_string(iree_status_code(status));
+        iree_status_ignore(status);
+      }
+    });
+  }
+  for (auto& publisher : publishers) {
+    publisher.join();
+  }
+  EXPECT_EQ(submitted_, static_cast<uint64_t>(kPublishers));
+  EXPECT_EQ(retired_, submitted_);
+  EXPECT_EQ(copied_bytes_, 0u);
+  Stop();
+  // The fixture tracks one target; release the other publishers' handles here.
+  for (size_t i = 0; i + 1 < kPublishers; ++i) {
+    iree_hal_amd_fabric_memory_deinitialize(context_.api, context_.event_sink,
+                                            &targets[i].code);
+  }
 }
 
 }  // namespace
