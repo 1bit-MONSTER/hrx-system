@@ -239,6 +239,26 @@ typedef struct iree_hal_amd_gpu_device_t {
 
 static const iree_hal_device_vtable_t iree_hal_amd_gpu_device_vtable;
 
+// A code publication that outlives this budget is reported as DEADLINE_EXCEEDED from the publication wait; the
+// loader retries it once (engine#3916). Measuring a slow publication must not need a rebuild, so an explicit
+// environment variable overrides the default and values outside 1..3600000 ms are ignored.
+static uint32_t iree_hal_amd_gpu_device_code_publication_timeout_ms(void) {
+  const uint32_t default_ms = 60000;
+  const char* value = getenv("HRX_CODE_PUBLICATION_TIMEOUT_MS");
+  if (value == NULL) {
+    return default_ms;
+  }
+  uint32_t parsed = 0;
+  const iree_string_view_t text =
+      iree_string_view_trim(iree_make_cstring_view(value));
+  if (iree_string_view_is_empty(text) ||
+      !iree_string_view_atoi_uint32(text, &parsed) || parsed == 0 ||
+      parsed > 3600000) {
+    return default_ms;
+  }
+  return parsed;
+}
+
 void iree_hal_amd_gpu_device_options_initialize(
     iree_hal_amd_gpu_device_options_t* out_options) {
   *out_options = (iree_hal_amd_gpu_device_options_t){
@@ -246,7 +266,8 @@ void iree_hal_amd_gpu_device_options_initialize(
       .queue_count = 4,
       .host_numa_node = UINT32_MAX,
       .completion_spin_ns = 1000000000,
-      .code_publication_timeout_ms = 60000,
+      .code_publication_timeout_ms =
+          iree_hal_amd_gpu_device_code_publication_timeout_ms(),
       .failure_timeout_ms = 30000,
       .queue = {.ring_byte_length = 0,
                 .retirement_capacity = 256,
