@@ -297,6 +297,23 @@ static amdf_status_t iree_hal_amd_gpu_code_queue_submit_user(
 // the context: the point moves to |outstanding| so the next publication retires
 // it before rewriting the single command slot, and reports its own deadline if
 // the queue is genuinely stuck.
+// A publication's own deadline is not the queue's (engine#4091, engine#4094).
+//
+// The callers below latch `queue->failure` for a failure that is terminal -- "closed for good", in this file's own
+// words -- and every later publish() then returns it without trying. A DEADLINE_EXCEEDED from the retirement query is
+// the opposite of terminal: it is the "not retired yet" answer this loop asks for on every recheck, and the caller's
+// own budget is what decides whether the wait is over. Latched, it closed the code publisher for the whole process:
+// measured on strixhalo, the next graph's every kernel executable failed with
+//
+//   code_queue.c:371: DEADLINE_EXCEEDED; [compute code publisher is closed] libamdf API status 0x00000007
+//
+// and 69 to 910 "failed to prepare command" lines followed, with no driver-side reset in dmesg and the GPU queue
+// otherwise healthy. So a deadline falls through to the caller instead of closing the queue.
+static bool iree_hal_amd_gpu_code_queue_is_publication_deadline(
+    amdf_status_t status) {
+  return amdf_status_code(status) == AMDF_STATUS_CODE_DEADLINE_EXCEEDED;
+}
+
 static iree_status_t iree_hal_amd_gpu_code_queue_wait(
     iree_hal_amd_gpu_code_queue_t* queue, iree_timeout_t timeout,
     uint64_t submission) {
@@ -308,7 +325,8 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
   if (queue->kernel && amdf_status_is_ok(wait_status)) {
     wait_status = queue->context->api->kernel_queue_request_notification(
         queue->kernel->queue, submission, &notification);
-    if (!amdf_status_is_ok(wait_status)) {
+    if (!amdf_status_is_ok(wait_status) &&
+        !iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
       queue->failure = wait_status;
     }
   }
@@ -323,9 +341,14 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
       uint64_t retired = 0;
       wait_status =
           iree_hal_amd_gpu_pm4_kmq_storage_refresh(queue->kernel, &retired);
-      if (!amdf_status_is_ok(wait_status)) {
+      if (!amdf_status_is_ok(wait_status) &&
+          !iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
         queue->failure = wait_status;
         break;
+      }
+      if (!amdf_status_is_ok(wait_status)) {
+        // Not retired yet: this iteration says nothing about the queue, so the caller's budget decides (below).
+        wait_status = AMDF_STATUS_OK;
       }
       if (retired >= submission) {
         break;
