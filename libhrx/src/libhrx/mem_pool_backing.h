@@ -44,6 +44,8 @@ typedef struct hrx_mem_pool_backing_t {
   iree_hal_pool_t* cache;
   // Retained sources for device storage, acquired only when requested.
   hrx_mem_pool_sources_t device;
+  // Retained device source that admits DMA-BUF export.
+  iree_hal_pool_t* device_export_source;
   // Retained sources for uncached device storage.
   hrx_mem_pool_sources_t uncached_device;
   // Retained sources with required coherent public host access.

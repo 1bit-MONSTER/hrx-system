@@ -55,6 +55,12 @@ typedef uint32_t hrx_buffer_usage_t;
 // Callers retain the backing until every alias is detached and all accesses
 // have completed. Host-pointer import cannot provide this capability.
 #define HRX_BUFFER_USAGE_MAPPING_SOURCE 0x04000000u
+// Owned device backing prepared for DMA-BUF export. Allocation selects a
+// source that admits the export class; the export itself is
+// hrx_buffer_export_dmabuf. A buffer whose usage omits this bit can still be
+// exported when its source admitted the class for another reason, and refuses
+// with UNAVAILABLE otherwise.
+#define HRX_BUFFER_USAGE_SHARING_EXPORT 0x00010000u
 #define HRX_BUFFER_USAGE_DEFAULT 0x00000C03u
 
 // Operation flags for hrx_buffer_map. READ/WRITE are permissions; DISCARD
@@ -149,6 +155,19 @@ HRX_API hrx_status_t hrx_buffer_query_address(hrx_buffer_t buffer,
                                               uint64_t* out_address);
 
 HRX_API hrx_status_t hrx_buffer_get_size(hrx_buffer_t buffer, size_t* size);
+
+// Exports the buffer as an independently owned Linux DMA-BUF descriptor. The
+// descriptor is the zero-copy handoff to another device (for example the NPU):
+// the importer maps the whole object and adds |out_offset| to reach the
+// buffer's first byte. The caller owns the descriptor and must close it; the
+// buffer's allocation epoch must stay alive until every importer has finished.
+// Export does not synchronize, so order the producer's work before the
+// importer's first use and order the importer's completion before the
+// allocation is released. Returns UNAVAILABLE when the backing does not admit
+// the DMA-BUF export class, and UNIMPLEMENTED off Linux. On failure both
+// outputs are unchanged.
+HRX_API hrx_status_t hrx_buffer_export_dmabuf(hrx_buffer_t buffer, int* out_fd,
+                                              uint64_t* out_offset);
 
 // Physical allocation and suballocation are separate policies. A source pool
 // qualifies access and placement once; caches retain unused whole ranges;

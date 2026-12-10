@@ -76,8 +76,15 @@ static iree_status_t hrx_mem_pool_query_range_length(
   return iree_ok_status();
 }
 
+// Exact DMA-BUF export class for device-local sources. The array has static
+// lifetime because the pool keeps the class pointer in its immutable options.
+static const iree_hal_external_storage_class_t HRX_MEM_POOL_DEVICE_EXPORTS[] = {
+    {IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}},
+};
+
 typedef enum hrx_mem_pool_source_kind_e {
   HRX_MEM_POOL_SOURCE_DEVICE = 0,
+  HRX_MEM_POOL_SOURCE_DEVICE_EXPORT,
   HRX_MEM_POOL_SOURCE_UNCACHED_DEVICE,
   HRX_MEM_POOL_SOURCE_HOST,
   HRX_MEM_POOL_SOURCE_COMMON_HOST,
@@ -97,6 +104,8 @@ static iree_hal_pool_t** hrx_mem_pool_backing_source_slot(
     case HRX_MEM_POOL_SOURCE_DEVICE:
       return mapping_source ? &backing->device.mapping
                             : &backing->device.ordinary;
+    case HRX_MEM_POOL_SOURCE_DEVICE_EXPORT:
+      return &backing->device_export_source;
     case HRX_MEM_POOL_SOURCE_UNCACHED_DEVICE:
       return mapping_source ? &backing->uncached_device.mapping
                             : &backing->uncached_device.ordinary;
@@ -144,6 +153,7 @@ static iree_status_t hrx_mem_pool_backing_create_source(
     hrx_buffer_usage_t usage, iree_hal_pool_t** out_pool) {
   const bool mapping_source =
       iree_any_bit_set(usage, HRX_BUFFER_USAGE_MAPPING_SOURCE);
+  const bool device_export = kind == HRX_MEM_POOL_SOURCE_DEVICE_EXPORT;
   const bool fine_grained = kind == HRX_MEM_POOL_SOURCE_FINE_GRAINED_HOST;
   const bool common_address = kind == HRX_MEM_POOL_SOURCE_COMMON_HOST ||
                               kind == HRX_MEM_POOL_SOURCE_FINE_GRAINED_HOST ||
@@ -250,6 +260,12 @@ static iree_status_t hrx_mem_pool_backing_create_source(
     options.imports.class_count = 1;
     options.imports.classes = &import_class;
   }
+  if (device_export) {
+    options.owned.exports = (iree_hal_pool_export_classes_t){
+        .class_count = IREE_ARRAYSIZE(HRX_MEM_POOL_DEVICE_EXPORTS),
+        .classes = HRX_MEM_POOL_DEVICE_EXPORTS,
+    };
+  }
   const bool requires_host = common_address || host_coherent ||
                              (kind == HRX_MEM_POOL_SOURCE_DEVICE &&
                               device->type == HRX_ACCELERATOR_CPU);
@@ -259,6 +275,7 @@ static iree_status_t hrx_mem_pool_backing_create_source(
     options.preferences.host = host;
   }
   if ((kind == HRX_MEM_POOL_SOURCE_DEVICE ||
+       kind == HRX_MEM_POOL_SOURCE_DEVICE_EXPORT ||
        kind == HRX_MEM_POOL_SOURCE_UNCACHED_DEVICE) &&
       device->type != HRX_ACCELERATOR_CPU) {
     const iree_hal_device_topology_info_t* topology_info =
@@ -285,6 +302,10 @@ static iree_status_t hrx_mem_pool_backing_create_source(
   switch (kind) {
     case HRX_MEM_POOL_SOURCE_DEVICE:
       options.trace_name = iree_make_cstring_view("hrx-device-source");
+      break;
+    case HRX_MEM_POOL_SOURCE_DEVICE_EXPORT:
+      options.trace_name =
+          iree_make_cstring_view("hrx-device-export-source");
       break;
     case HRX_MEM_POOL_SOURCE_UNCACHED_DEVICE:
       options.trace_name = iree_make_cstring_view("hrx-uncached-source");
@@ -419,6 +440,7 @@ void hrx_mem_pool_backing_deinitialize(hrx_mem_pool_backing_t* backing) {
   iree_hal_pool_release(backing->cache);
   iree_hal_pool_release(backing->device.ordinary);
   iree_hal_pool_release(backing->device.mapping);
+  iree_hal_pool_release(backing->device_export_source);
   iree_hal_pool_release(backing->uncached_device.ordinary);
   iree_hal_pool_release(backing->uncached_device.mapping);
   iree_hal_pool_release(backing->host.ordinary);
@@ -473,6 +495,13 @@ iree_status_t hrx_mem_pool_backing_retain_allocation_source(
     kind = HRX_MEM_POOL_SOURCE_HOST;
   } else if (uncached) {
     kind = HRX_MEM_POOL_SOURCE_UNCACHED_DEVICE;
+  } else if (iree_any_bit_set(usage, HRX_BUFFER_USAGE_SHARING_EXPORT)) {
+    // DMA-BUF export is admitted by the local device profile only on a source
+    // that requested the class. On a CPU device the export is not advertised,
+    // so keep the ordinary source and let hrx_buffer_export_dmabuf refuse.
+    kind = device->type == HRX_ACCELERATOR_CPU
+               ? HRX_MEM_POOL_SOURCE_DEVICE
+               : HRX_MEM_POOL_SOURCE_DEVICE_EXPORT;
   }
   return hrx_mem_pool_backing_retain_source(device, kind, usage, out_pool);
 }

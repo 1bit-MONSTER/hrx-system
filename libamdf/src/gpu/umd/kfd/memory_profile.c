@@ -369,12 +369,18 @@ amdf_status_t amdf_gpu_kfd_query_memory_profile(
               AMDF_GPU_DEVICE_FEATURE_LOCAL_MEMORY) != 0 &&
              memory_profile_ordinal == ordinal++) {
     profile.memory_class = AMDF_MEMORY_CLASS_LOCAL;
-    profile.roles = AMDF_MEMORY_PROFILE_ROLE_CREATE;
+    // Device-local backing is exportable as a DMA-BUF as well: KFD exports the
+    // underlying GEM object, and the importer maps the whole object while the
+    // buffer's storage offset travels with the handle. This is the GPU->NPU
+    // zero-copy route that used to ride ROCr's portable export.
+    profile.roles = AMDF_MEMORY_PROFILE_ROLE_CREATE |
+                    AMDF_MEMORY_PROFILE_ROLE_EXPORT;
     profile.guaranteed_flags =
         AMDF_MEMORY_FLAG_DEVICE_LOCAL | AMDF_MEMORY_FLAG_DEVICE_ADDRESS;
     profile.supported_flags =
         profile.guaranteed_flags | AMDF_MEMORY_FLAG_QUEUE_STORAGE |
-        AMDF_MEMORY_FLAG_MAPPING_SOURCE | AMDF_MEMORY_FLAG_DEVICE_UNCACHED;
+        AMDF_MEMORY_FLAG_MAPPING_SOURCE | AMDF_MEMORY_FLAG_DEVICE_UNCACHED |
+        AMDF_MEMORY_FLAG_SHAREABLE;
     if ((topology->memory_features &
          AMDF_GPU_DEVICE_FEATURE_HOST_VISIBLE_LOCAL_MEMORY) != 0) {
       profile.roles |= AMDF_MEMORY_PROFILE_ROLE_HOST_MAP;
@@ -400,6 +406,14 @@ amdf_status_t amdf_gpu_kfd_query_memory_profile(
     if (amdf_gpu_kfd_supports_legacy_sdma_visibility(topology)) {
       profile.visibility.describe_site = amdf_gpu_kfd_sdma_local_describe_site;
     }
+    profile.external_memory_support_count = 1;
+    profile.external_memory_support[0] = (amdf_external_memory_support_t){
+        .type = AMDF_EXTERNAL_MEMORY_TYPE_DMA_BUF_FD,
+        .flags = AMDF_EXTERNAL_MEMORY_SUPPORT_FLAG_EXPORT |
+                 AMDF_EXTERNAL_MEMORY_SUPPORT_FLAG_SOURCE_OFFSET,
+        .source_offset_alignment = 1,
+        .byte_length_alignment = 1,
+    };
   } else if (native_lifetime == AMDF_NATIVE_LIFETIME_PROCESS &&
              memory_profile_ordinal == ordinal++) {
     profile.memory_class = AMDF_MEMORY_CLASS_SYSTEM;
