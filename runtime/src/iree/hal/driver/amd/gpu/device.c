@@ -240,10 +240,12 @@ typedef struct iree_hal_amd_gpu_device_t {
 static const iree_hal_device_vtable_t iree_hal_amd_gpu_device_vtable;
 
 // A code publication that outlives this budget is reported as DEADLINE_EXCEEDED from the publication wait; the
-// loader retries it once (engine#3916). Measuring a slow publication must not need a rebuild, so an explicit
-// environment variable overrides the default and values outside 1..3600000 ms are ignored.
+// loader retries it once (engine#3916). The budget has to cover a cold, contended JIT of the slowest kernel: a
+// 60 s default failed on gfx1151 while the same command finished in 58 s once given 600 s (engine#4091), so 600 s
+// is the default and hw-gate no longer has to export anything for a gate run to pass. Values outside
+// 1..3600000 ms are ignored, so an explicit environment variable still overrides the default for experiments.
 static uint32_t iree_hal_amd_gpu_device_code_publication_timeout_ms(void) {
-  const uint32_t default_ms = 60000;
+  const uint32_t default_ms = 600000;
   const char* value = getenv("HRX_CODE_PUBLICATION_TIMEOUT_MS");
   if (value == NULL) {
     return default_ms;
