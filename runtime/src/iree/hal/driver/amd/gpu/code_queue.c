@@ -325,9 +325,13 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
   if (queue->kernel && amdf_status_is_ok(wait_status)) {
     wait_status = queue->context->api->kernel_queue_request_notification(
         queue->kernel->queue, submission, &notification);
-    if (!amdf_status_is_ok(wait_status) &&
-        !iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
-      queue->failure = wait_status;
+    if (!amdf_status_is_ok(wait_status)) {
+      // A deadline is this publication's result, not the queue's: it falls through to the caller and is NOT latched
+      // (engine#4091). Latching it closed the publisher for the whole process; retrying it in this loop would turn a
+      // dead query into a hang when the caller asked for no deadline at all.
+      if (!iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
+        queue->failure = wait_status;
+      }
     }
   }
   while (amdf_status_is_ok(wait_status)) {
@@ -341,14 +345,13 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
       uint64_t retired = 0;
       wait_status =
           iree_hal_amd_gpu_pm4_kmq_storage_refresh(queue->kernel, &retired);
-      if (!amdf_status_is_ok(wait_status) &&
-          !iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
-        queue->failure = wait_status;
-        break;
-      }
       if (!amdf_status_is_ok(wait_status)) {
-        // Not retired yet: this iteration says nothing about the queue, so the caller's budget decides (below).
-        wait_status = AMDF_STATUS_OK;
+        // Same rule as above: a deadline from the retirement query is "not retired yet", returned to this publication's
+        // caller and never latched. Only a terminal native failure closes the queue for good.
+        if (!iree_hal_amd_gpu_code_queue_is_publication_deadline(wait_status)) {
+          queue->failure = wait_status;
+        }
+        break;
       }
       if (retired >= submission) {
         break;

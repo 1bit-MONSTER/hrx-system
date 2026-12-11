@@ -621,6 +621,48 @@ TEST_F(CodeTest, AcceptedFailureKeepsTargetUntilNativeStop) {
   EXPECT_FALSE(memories_[1].allocated);
 }
 
+// engine#4091, engine#4094: a publication deadline must NOT close the publisher for good.
+//
+// The wait loop latches a non-OK status into `queue->failure`, which `code_queue.c` documents as "closed for good" --
+// every later publication then returns it without trying. That is right for a terminal native failure and wrong for a
+// DEADLINE_EXCEEDED from the retirement query, which is the "not retired yet" answer the same loop asks for on every
+// recheck (and which the loop's own comment already keeps out of `queue->failure` for its own timeout).
+//
+// Measured on strixhalo (engine#4091): the status that latched was 0x7 = DEADLINE_EXCEEDED, and from then on every
+// kernel executable failed to load with `[compute code publisher is closed]`, followed by 69 to 910 "failed to prepare
+// command" lines for a graph with no defect, until the process exited. Two of seven attempts under load.
+TEST_F(CodeTest, PublicationDeadlineFromTheRetirementQueryDoesNotCloseThePublisher) {
+  IREE_ASSERT_OK(Allocate());
+  // What the field sample saw: `kernel_queue_refresh_status` answering with a terminal_status of DEADLINE_EXCEEDED.
+  auto_retire_ = false;
+  retirement_status_ = amdf_make_api_status(AMDF_STATUS_CODE_DEADLINE_EXCEEDED);
+  // This publication fails with its own deadline ...
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED, Publish());
+  EXPECT_EQ(retired_, 0u);
+  // ... and the publisher is still OPEN: the query answers normally again, so the next publication goes through.
+  // Before this fix it returned the latched deadline with the "publisher is closed" label, and nothing in the process
+  // could publish again -- the stickiness the two issues report.
+  retirement_status_ = AMDF_STATUS_OK;
+  auto_retire_ = true;
+  IREE_ASSERT_OK(Publish());
+  EXPECT_EQ(retired_, submitted_);
+  Stop();
+}
+
+// The other side of the same rule, so "a deadline does not latch" cannot be satisfied by removing the latch: a TERMINAL
+// native failure still closes the publisher, and a later publication still fails with it without submitting anything new.
+TEST_F(CodeTest, TerminalRetirementFailureStillClosesThePublisher) {
+  IREE_ASSERT_OK(Allocate());
+  auto_retire_ = false;
+  retirement_status_ = amdf_make_api_status(AMDF_STATUS_CODE_DEVICE_LOST);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS, Publish());
+  const uint64_t submitted_before = submitted_;
+  // Closed for good: the same failure, and no new submission.
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS, Publish());
+  EXPECT_EQ(submitted_, submitted_before);
+  Stop();
+}
+
 TEST_F(CodeTest, PublicationDeadlineKeepsTargetUntilNativeStop) {
   IREE_ASSERT_OK(Allocate());
   auto_retire_ = false;
