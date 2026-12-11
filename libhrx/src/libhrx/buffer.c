@@ -8,6 +8,14 @@
 
 #include <string.h>
 
+#include "iree/base/target_platform.h"
+
+#if defined(IREE_PLATFORM_LINUX)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "device_group.h"
 #include "hrx_internal.h"
 
@@ -303,6 +311,54 @@ hrx_status_t hrx_buffer_get_size(hrx_buffer_t buffer, size_t* size) {
   }
   *size = buffer->size;
   return hrx_ok_status();
+}
+
+hrx_status_t hrx_buffer_export_dmabuf(hrx_buffer_t buffer, int* out_fd,
+                                      uint64_t* out_offset) {
+  if (!buffer || !out_fd || !out_offset) {
+    return hrx_make_status(HRX_STATUS_INVALID_ARGUMENT,
+                           "buffer, descriptor, or offset is NULL");
+  }
+#if !defined(IREE_PLATFORM_LINUX)
+  return hrx_make_status(HRX_STATUS_UNIMPLEMENTED,
+                         "DMA-BUF export is only available on Linux");
+#else
+  if (!buffer->hal_buffer) {
+    return hrx_make_status(HRX_STATUS_INVALID_ARGUMENT,
+                           "buffer has no prepared memory contract");
+  }
+  iree_hal_external_storage_t storage = {0};
+  iree_hal_buffer_range_t logical_range = {0};
+  iree_status_t status = iree_hal_buffer_export(
+      buffer->hal_buffer,
+      iree_hal_make_buffer_range(0, IREE_HAL_WHOLE_BUFFER),
+      iree_hal_make_external_storage_class(
+          IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD),
+      &storage, &logical_range);
+  if (!iree_status_is_ok(status)) {
+    return hrx_status_from_iree(status);
+  }
+  if (storage.storage_class.type !=
+      IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD) {
+    iree_hal_external_storage_release(&storage);
+    return hrx_make_status(HRX_STATUS_UNIMPLEMENTED,
+                           "export did not return a DMA-BUF descriptor");
+  }
+  // Transfer an independent descriptor to the caller, then let the exporter's
+  // own release close the original transport.
+  const int descriptor =
+      fcntl(storage.payload.file_descriptor, F_DUPFD_CLOEXEC, 0);
+  const int saved_errno = errno;
+  iree_hal_external_storage_release(&storage);
+  if (descriptor < 0) {
+    (void)saved_errno;
+    return hrx_make_status(HRX_STATUS_OUT_OF_MEMORY,
+                           "DMA-BUF descriptor duplication failed");
+  }
+  *out_fd = descriptor;
+  *out_offset = logical_range.byte_offset;
+  return hrx_ok_status();
+#endif
 }
 
 hrx_status_t hrx_host_memory_register(hrx_device_t device, void* host_ptr,

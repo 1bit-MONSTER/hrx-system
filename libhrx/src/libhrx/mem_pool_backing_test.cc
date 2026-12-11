@@ -7,6 +7,12 @@
 #include <memory>
 #include <vector>
 
+#include "iree/base/target_platform.h"
+
+#if defined(IREE_PLATFORM_LINUX)
+#include <unistd.h>
+#endif
+
 #include "hrx_internal.h"
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
@@ -90,6 +96,45 @@ TEST_F(MemPoolBackingTest, SignalsShareQualifiedBackingAndReuseIdleStorage) {
       iree_infinite_timeout(), &reused));
   HalBuffer signal(reused, iree_hal_buffer_release);
   EXPECT_EQ(iree_hal_buffer_memory_view(signal.get()).backing, backing);
+}
+
+TEST_F(MemPoolBackingTest, SharingExportAllocationExportsDmaBufOnGpu) {
+#if !defined(IREE_PLATFORM_LINUX)
+  GTEST_SKIP() << "DMA-BUF export is Linux-only";
+#else
+  hrx_accelerator_type_t type = HRX_ACCELERATOR_CPU;
+  IREE_ASSERT_OK(hrx_status_to_iree(
+      hrx_device_get_type(device_, &type)));
+  hrx_buffer_t buffer = nullptr;
+  const hrx_buffer_params_t params = {
+      HRX_MEMORY_TYPE_DEVICE_LOCAL,
+      HRX_MEMORY_ACCESS_ALL,
+      HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_SHARING_EXPORT,
+  };
+  IREE_ASSERT_OK(hrx_status_to_iree(
+      hrx_allocator_allocate_buffer(hrx_device_allocator(device_), params,
+                                    4096, &buffer)));
+  int descriptor = -1;
+  uint64_t offset = 0;
+  const hrx_status_t status =
+      hrx_buffer_export_dmabuf(buffer, &descriptor, &offset);
+  if (type == HRX_ACCELERATOR_GPU) {
+    IREE_ASSERT_OK(hrx_status_to_iree(status));
+    EXPECT_GE(descriptor, 0);
+    const off_t exported_bytes = lseek(descriptor, 0, SEEK_END);
+    EXPECT_GT(exported_bytes, 0);
+    EXPECT_LE(offset + 4096u, uint64_t(exported_bytes));
+    EXPECT_EQ(close(descriptor), 0);
+  } else {
+    // A CPU source does not advertise the DMA-BUF class, so the export refuses
+    // instead of guessing and the outputs stay untouched.
+    EXPECT_EQ(hrx_status_code(status), HRX_STATUS_UNAVAILABLE);
+    hrx_status_ignore(status);
+    EXPECT_EQ(descriptor, -1);
+    EXPECT_EQ(offset, 0u);
+  }
+  hrx_buffer_release(buffer);
+#endif
 }
 
 }  // namespace

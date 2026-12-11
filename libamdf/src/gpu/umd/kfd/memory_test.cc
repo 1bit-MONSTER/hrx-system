@@ -177,6 +177,16 @@ TEST(LinuxGpuMemoryProfileTest,
   EXPECT_NE(local.supported_flags & AMDF_MEMORY_FLAG_HOST_ADDRESS_IDENTITY, 0u);
   EXPECT_NE(local.guaranteed_flags & AMDF_MEMORY_FLAG_DEVICE_LOCAL, 0u);
   EXPECT_EQ(local.supported_flags & AMDF_MEMORY_FLAG_HOST_FILE_IO, 0u);
+  // The GPU->NPU zero-copy route: local backing exports as a DMA-BUF. KFD
+  // exports the containing GEM object, so a suballocation carries its offset.
+  EXPECT_NE(local.roles & AMDF_MEMORY_PROFILE_ROLE_EXPORT, 0u);
+  EXPECT_NE(local.supported_flags & AMDF_MEMORY_FLAG_SHAREABLE, 0u);
+  ASSERT_EQ(local.external_memory_support_count, 1u);
+  EXPECT_EQ(local.external_memory_support[0].type,
+            AMDF_EXTERNAL_MEMORY_TYPE_DMA_BUF_FD);
+  EXPECT_EQ(local.external_memory_support[0].flags,
+            AMDF_EXTERNAL_MEMORY_SUPPORT_FLAG_EXPORT |
+                AMDF_EXTERNAL_MEMORY_SUPPORT_FLAG_SOURCE_OFFSET);
 }
 
 TEST(LinuxGpuMemoryProfileTest, HostImportsCannotConsumeGttCapacityTwice) {
@@ -296,7 +306,8 @@ TEST(LinuxGpuMemoryProfileTest, ProcessLifetimeUsesDenseOptionalProfiles) {
   EXPECT_NE(local_profile.construction.query_access, nullptr);
   EXPECT_EQ(local_profile.memory_class, AMDF_MEMORY_CLASS_LOCAL);
   EXPECT_EQ(local_profile.roles, AMDF_MEMORY_PROFILE_ROLE_CREATE |
-                                     AMDF_MEMORY_PROFILE_ROLE_HOST_MAP);
+                                     AMDF_MEMORY_PROFILE_ROLE_HOST_MAP |
+                                     AMDF_MEMORY_PROFILE_ROLE_EXPORT);
   EXPECT_EQ(local_profile.guaranteed_flags,
             AMDF_MEMORY_FLAG_DEVICE_LOCAL | AMDF_MEMORY_FLAG_DEVICE_ADDRESS);
   EXPECT_NE(local_profile.supported_flags & AMDF_MEMORY_FLAG_QUEUE_STORAGE, 0u);
@@ -354,7 +365,9 @@ TEST(LinuxGpuMemoryProfileTest, ProcessLifetimeUsesDenseOptionalProfiles) {
   const amdf_memory_native_profile_t nonvisible_local_profile =
       QueryProfile(&device, 2);
   EXPECT_EQ(nonvisible_local_profile.memory_class, AMDF_MEMORY_CLASS_LOCAL);
-  EXPECT_EQ(nonvisible_local_profile.roles, AMDF_MEMORY_PROFILE_ROLE_CREATE);
+  EXPECT_EQ(nonvisible_local_profile.roles,
+            AMDF_MEMORY_PROFILE_ROLE_CREATE |
+                AMDF_MEMORY_PROFILE_ROLE_EXPORT);
   EXPECT_NE(
       nonvisible_local_profile.supported_flags & AMDF_MEMORY_FLAG_QUEUE_STORAGE,
       0u);
@@ -392,7 +405,8 @@ TEST(LinuxGpuMemoryProfileTest, QualifiesLocalBackingByHiveOrDirectedPciPeer) {
   ASSERT_TRUE(
       backing.construction.query_access(&backing, &candidate, &candidate));
   EXPECT_EQ(candidate.memory_class, AMDF_MEMORY_CLASS_LOCAL);
-  EXPECT_EQ(candidate.roles, AMDF_MEMORY_PROFILE_ROLE_CREATE);
+  EXPECT_EQ(candidate.roles, AMDF_MEMORY_PROFILE_ROLE_CREATE |
+                                 AMDF_MEMORY_PROFILE_ROLE_EXPORT);
   EXPECT_EQ(candidate.guaranteed_flags & AMDF_MEMORY_FLAG_HOST_COHERENT, 0u);
   EXPECT_EQ(candidate.supported_flags & AMDF_MEMORY_FLAG_HOST_COHERENT, 0u);
   EXPECT_EQ(candidate.device_address.maximum_address, (UINT64_C(1) << 47) - 1);
