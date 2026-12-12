@@ -480,6 +480,12 @@ hrx_runtime_set_device_event_sink(hrx_device_event_sink_t sink);
 HRX_API hrx_status_t hrx_gpu_initialize(uint32_t flags);
 HRX_API hrx_status_t hrx_gpu_shutdown(void);
 HRX_API hrx_status_t hrx_gpu_device_count(int* count);
+// Returns a borrowed reference to the device at |index|: the runtime owns the
+// single reference the device starts with, so callers must not release a handle
+// they did not retain. A get -> release -> shutdown sequence therefore does not
+// drop a reference, it takes the count to zero and the device is torn down,
+// leaving the handle unusable for every other holder of it. See
+// hrx_device_release() for what that costs.
 HRX_API hrx_status_t hrx_gpu_device_get(int index, hrx_device_t* device);
 
 //===----------------------------------------------------------------------===//
@@ -489,6 +495,7 @@ HRX_API hrx_status_t hrx_gpu_device_get(int index, hrx_device_t* device);
 HRX_API hrx_status_t hrx_cpu_initialize(uint32_t flags);
 HRX_API hrx_status_t hrx_cpu_shutdown(void);
 HRX_API hrx_status_t hrx_cpu_device_count(int* count);
+// Returns a borrowed reference; see hrx_gpu_device_get().
 HRX_API hrx_status_t hrx_cpu_device_get(int index, hrx_device_t* device);
 
 //===----------------------------------------------------------------------===//
@@ -506,6 +513,14 @@ HRX_API hrx_status_t hrx_device_synchronize(hrx_device_t device);
 HRX_API hrx_status_t hrx_device_get_type(hrx_device_t device,
                                          hrx_accelerator_type_t* type);
 
+// hrx_device_retain() turns a borrowed handle into an owned one; a release
+// that does not match a retain is a bug. Because the device starts with one
+// reference owned by the runtime, releasing a handle that was never retained
+// takes the count to zero, tears the device down, and leaves the handle
+// unusable for every other holder of it. The refcount-zero path does end a
+// live profiling session before it drops the HAL device, so such a release no
+// longer also discards a capture — the device teardown is still the reason not
+// to do it.
 HRX_API void hrx_device_retain(hrx_device_t device);
 HRX_API void hrx_device_release(hrx_device_t device);
 
